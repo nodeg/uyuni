@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: 2026 SUSE LLC
 #
 # SPDX-License-Identifier: Apache-2.0
+# (fork test run: touched to trigger the build)
 
 name: Controller Test Image
 
