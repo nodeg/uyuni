@@ -17,12 +17,18 @@ permissions:
 env:
   TOOLS_REPO: https://download.opensuse.org/repositories/systemsmanagement:/Uyuni:/Master:/ContainerUtils/Ubuntu_24.04
   FQDN: uyuni-spike.example.test
+  # Throwaway credentials of a throwaway runner.
+  PASS: Spike-pass-123
+  IMAGE: systemsmanagement/uyuni/master/containerfile/uyuni/server
+  REGISTRY: registry.opensuse.org
 
 jobs:
   spike:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
       - name: Runner facts
         run: |
           {
@@ -48,3 +54,99 @@ jobs:
             echo "::group::mgradm $c --help"; mgradm $c --help 2>&1 || true; echo "::endgroup::"
           done
           echo "::group::mgrctl exec/cp --help"; mgrctl exec --help 2>&1 || true; mgrctl cp --help 2>&1 || true; echo "::endgroup::"
+
+      - name: Summary header
+        run: |
+          printf '### Results\n| Question | Result | Detail |\n|---|---|---|\n' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Q1 install unattended from the published development image
+        id: q1
+        timeout-minutes: 30
+        continue-on-error: true
+        run: |
+          echo "127.0.0.1 $FQDN" | sudo tee -a /etc/hosts
+          S=$(date +%s)
+          sudo mgradm install podman "$FQDN" \
+            --registry-host "$REGISTRY" --image "$IMAGE" --tag latest \
+            --ssl-password "$PASS" --admin-password "$PASS" --email admin@example.test \
+            --organization "SUSE Test" 2>&1 | tee /tmp/install.log
+          rc=${PIPESTATUS[0]}
+          echo "| Q1 unattended install | $([ $rc = 0 ] && echo YES || echo NO) | rc=$rc, $(( $(date +%s) - S ))s |" >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
+
+      - name: Q5 server is usable (login page, API login)
+        if: always() && steps.q1.outcome == 'success'
+        continue-on-error: true
+        run: |
+          S=$(date +%s)
+          until curl -ksf "https://$FQDN/rhn/Login.do" -o /dev/null; do [ $(( $(date +%s) - S )) -gt 600 ] && break; sleep 5; done
+          code=$(curl -ks -o /tmp/login.out -w '%{http_code}' -H 'Content-Type: application/json' -d "{\"login\":\"admin\",\"password\":\"$PASS\"}" "https://$FQDN/rhn/manager/api/auth/login")
+          echo "| Q5 server usable | $([ "$code" = 200 ] && echo YES || echo NO) | login page after $(( $(date +%s) - S ))s, API login HTTP $code |" >> "$GITHUB_STEP_SUMMARY"
+          [ "$code" = 200 ]
+
+      - name: Q11 mgrctl exec and cp
+        if: always() && steps.q1.outcome == 'success'
+        continue-on-error: true
+        run: |
+          out=$(sudo mgrctl exec 'cat /etc/os-release | head -1' 2>&1); rc1=$?
+          echo "$out"
+          sudo mgrctl cp server:/etc/hostname /tmp/h.out 2>&1; rc2=$?
+          echo "| Q11 mgrctl exec / cp | exec rc=$rc1, cp rc=$rc2 | $(echo "$out" | head -1 | cut -c1-60) |" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Q9 volumes and secrets mgradm creates vs the current scripts
+        if: always() && steps.q1.outcome == 'success'
+        continue-on-error: true
+        run: |
+          sudo podman volume ls --format '{{.Name}}' | sort > /tmp/mgradm_volumes
+          sudo podman secret ls --format '{{.Name}}' | sort > /tmp/mgradm_secrets
+          grep -oE '\-v [a-z0-9-]+:' testsuite/podman_runner/08_start_server.sh | sed 's/-v //; s/://' | sort -u > /tmp/script_volumes
+          grep -oE 'secret create [a-z0-9-]+' testsuite/podman_runner/07_server_setup.sh | awk '{print $3}' | sort -u > /tmp/script_secrets
+          {
+            echo "<details><summary>Q9 volumes: mgradm ($(wc -l </tmp/mgradm_volumes)) vs 08_start_server.sh ($(wc -l </tmp/script_volumes))</summary>"; echo '```'
+            echo "only mgradm:"; comm -23 /tmp/mgradm_volumes /tmp/script_volumes
+            echo "only script:"; comm -13 /tmp/mgradm_volumes /tmp/script_volumes
+            echo "secrets only mgradm:"; comm -23 /tmp/mgradm_secrets /tmp/script_secrets
+            echo "secrets only script:"; comm -13 /tmp/mgradm_secrets /tmp/script_secrets
+            echo '```'; echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+          sudo podman ps -a --format '{{.Names}} {{.Image}}'; sudo systemctl list-units --no-legend 'uyuni*' || true
+
+      - name: Q12 hosts contacted during install
+        if: always() && steps.q1.outcome != 'skipped'
+        continue-on-error: true
+        run: |
+          hosts=$(grep -oE 'https?://[A-Za-z0-9.-]+|[a-z0-9.-]+\.(org|com|io|net)(/|:)' /tmp/install.log | sed -E 's#https?://##; s#[/:]$##' | sort | uniq -c | sort -rn | head -8 | awk '{printf "%s(%s) ", $2, $1}')
+          echo "| Q12 hosts in install log | info | $hosts |" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Q7 backup, destroy, restore
+        if: always() && steps.q1.outcome == 'success'
+        timeout-minutes: 30
+        continue-on-error: true
+        run: |
+          S=$(date +%s); sudo mgradm backup create /tmp/backup --skipimages 2>&1 | tail -5; rc1=${PIPESTATUS[0]}; D1=$(( $(date +%s) - S ))
+          SIZE=$(sudo du -sh /tmp/backup | cut -f1)
+          sudo mgradm uninstall --force --purge-volumes 2>&1 | tail -3
+          S=$(date +%s); sudo mgradm backup restore /tmp/backup --skipimages --restart 2>&1 | tail -5; rc2=${PIPESTATUS[0]}; D2=$(( $(date +%s) - S ))
+          S=$(date +%s); until curl -ksf "https://$FQDN/rhn/Login.do" -o /dev/null; do [ $(( $(date +%s) - S )) -gt 600 ] && break; sleep 5; done
+          code=$(curl -ks -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d "{\"login\":\"admin\",\"password\":\"$PASS\"}" "https://$FQDN/rhn/manager/api/auth/login")
+          echo "| Q7 backup + restore | create rc=$rc1, restore rc=$rc2, API login after restore HTTP $code | backup $SIZE, create ${D1}s, restore ${D2}s (same runner, not a fresh job) |" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Q3 install from a locally built image
+        timeout-minutes: 30
+        continue-on-error: true
+        run: |
+          sudo mgradm uninstall --force --purge-volumes 2>&1 | tail -2 || true
+          sudo podman pull "$REGISTRY/$IMAGE:latest" >/dev/null 2>&1 || true
+          printf 'FROM %s/%s:latest\nRUN echo overlay-marker > /overlay-marker\n' "$REGISTRY" "$IMAGE" | sudo podman build -t localhost/spike-server:test -
+          S=$(date +%s)
+          sudo mgradm install podman "$FQDN" --image localhost/spike-server --tag test \
+            --ssl-password "$PASS" --admin-password "$PASS" --email admin@example.test --organization "SUSE Test" 2>&1 | tail -15
+          rc=${PIPESTATUS[0]}
+          marker=$(sudo mgrctl exec 'cat /overlay-marker' 2>&1 | tail -1)
+          echo "| Q3 locally built image | $([ "$marker" = overlay-marker ] && echo YES || echo NO) | install rc=$rc in $(( $(date +%s) - S ))s, marker: $marker |" >> "$GITHUB_STEP_SUMMARY"
+          [ "$marker" = overlay-marker ]
+
+      - name: Collect logs on failure
+        if: always()
+        run: |
+          sudo podman ps -a || true; sudo journalctl -u 'uyuni*' --no-pager -n 80 2>/dev/null | tail -80 || true; df -h / | tail -1
