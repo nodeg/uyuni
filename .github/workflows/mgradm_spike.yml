@@ -27,7 +27,7 @@ jobs:
   spike:
     name: ${{ matrix.case }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -91,7 +91,9 @@ jobs:
           S=$(date +%s); sudo -E mgradm backup restore /tmp/backup --skipimages 2>&1 | tail -4; echo "RESULT backup-restore: rc=${PIPESTATUS[0]} $(( $(date +%s) - S ))s"
           echo "units after restore: $(sudo systemctl list-unit-files 'uyuni*' --no-legend | tr '\n' ' ')"
           S=$(date +%s); sudo -E mgradm start 2>&1 | tail -4; echo "RESULT mgradm-start: rc=${PIPESTATUS[0]} $(( $(date +%s) - S ))s"
-          bash /tmp/wait_login.sh 400 | sed 's/^/RESULT backup-after: /'
+          bash /tmp/wait_login.sh 900 | sed 's/^/RESULT backup-after: /' || true
+          sudo podman ps -a --format '{{.Names}} {{.Status}}'
+          sudo journalctl -u uyuni-server --no-pager | grep -v 'volume create' | grep -vE 'podman\[' | tail -40 | cut -c1-240
 
       - name: bindmount - PR code via --podman-arg
         if: matrix.case == 'bindmount'
@@ -109,7 +111,7 @@ jobs:
           printf '[[registry]]\nlocation = "localhost:5000"\ninsecure = true\n' | sudo tee /etc/containers/registries.conf.d/999-spike.conf
           sudo podman run -d --name spike-registry -p 5000:5000 ghcr.io/uyuni-project/uyuni/ci-container-registry:master; sleep 5
           sudo podman pull "$REGISTRY/$IMAGE:latest" >/dev/null; sudo podman pull "$REGISTRY/uyuni/server-postgresql:latest" >/dev/null
-          printf 'FROM %s/%s:latest\nRUN echo overlay-marker > /overlay-marker\n' "$REGISTRY" "$IMAGE" | sudo podman build -t localhost:5000/uyuni/server:test -
+          printf 'FROM %s/%s:latest\nRUN echo overlay-marker > /overlay-marker\n' "$REGISTRY" "$IMAGE" | sudo podman build --format docker -t localhost:5000/uyuni/server:test -
           sudo podman tag "$REGISTRY/uyuni/server-postgresql:latest" localhost:5000/uyuni/server-postgresql:test
           sudo podman push --tls-verify=false localhost:5000/uyuni/server:test; sudo podman push --tls-verify=false localhost:5000/uyuni/server-postgresql:test
           S=$(date +%s)
