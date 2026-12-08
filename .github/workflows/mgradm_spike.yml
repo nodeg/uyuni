@@ -69,13 +69,22 @@ jobs:
         run: |
           echo "127.0.0.1 $FQDN" | sudo tee -a /etc/hosts
           S=$(date +%s)
-          sudo env UYUNI_SKIP_PREREQUISITES=1 mgradm install podman "$FQDN" \
+          sudo env UYUNI_SKIP_PREREQUISITES=1 mgradm install podman "$FQDN" --logLevel debug \
             --registry-host "$REGISTRY" --image "$IMAGE" --tag latest \
             --ssl-password "$PASS" --admin-password "$PASS" --email admin@example.test \
             --organization "SUSE Test" 2>&1 | tee /tmp/install.log
           rc=${PIPESTATUS[0]}
           echo "| Q1 unattended install | $([ $rc = 0 ] && echo YES || echo NO) | rc=$rc, $(( $(date +%s) - S ))s |" >> "$GITHUB_STEP_SUMMARY"
           exit $rc
+
+      - name: Q1 diagnostics (why did the server container exit?)
+        if: always() && steps.q1.outcome == 'failure'
+        continue-on-error: true
+        run: |
+          echo "::group::journal uyuni-server"; sudo journalctl -u uyuni-server --no-pager | grep -v 'volume create' | tail -120 | cut -c1-300; echo "::endgroup::"
+          echo "::group::podman ps / images / volumes"; sudo podman ps -a; sudo podman images; sudo podman volume ls | wc -l; echo "::endgroup::"
+          echo "::group::server unit file"; sudo systemctl cat uyuni-server | cut -c1-300; echo "::endgroup::"
+          echo "::group::ports and memory"; sudo ss -ltnp | head -20; free -m; echo "::endgroup::"
 
       - name: Q5 server is usable (login page, API login)
         if: always() && steps.q1.outcome == 'success'
@@ -134,19 +143,24 @@ jobs:
           code=$(curl -ks -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d "{\"login\":\"admin\",\"password\":\"$PASS\"}" "https://$FQDN/rhn/manager/api/auth/login")
           echo "| Q7 backup + restore | create rc=$rc1, restore rc=$rc2, API login after restore HTTP $code | backup $SIZE, create ${D1}s, restore ${D2}s (same runner, not a fresh job) |" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Q3 install from a locally built image
+      - name: Q3 install from a locally built image (via a local registry)
         timeout-minutes: 30
         continue-on-error: true
         run: |
-          sudo mgradm uninstall --force --purge-volumes 2>&1 | tail -2 || true
+          sudo env UYUNI_SKIP_PREREQUISITES=1 mgradm uninstall --force --purge-volumes 2>&1 | tail -2 || true
+          sudo mkdir -p /etc/containers/registries.conf.d
+          printf '[[registry]]\nlocation = "localhost:5000"\ninsecure = true\n' | sudo tee /etc/containers/registries.conf.d/999-spike.conf
+          sudo podman run -d --name spike-registry -p 5000:5000 ghcr.io/uyuni-project/uyuni/ci-container-registry:master
+          sleep 5
           sudo podman pull "$REGISTRY/$IMAGE:latest" >/dev/null 2>&1 || true
-          printf 'FROM %s/%s:latest\nRUN echo overlay-marker > /overlay-marker\n' "$REGISTRY" "$IMAGE" | sudo podman build -t localhost/spike-server:test -
+          printf 'FROM %s/%s:latest\nRUN echo overlay-marker > /overlay-marker\n' "$REGISTRY" "$IMAGE" | sudo podman build -t localhost:5000/spike-server:test -
+          sudo podman push --tls-verify=false localhost:5000/spike-server:test
           S=$(date +%s)
-          sudo env UYUNI_SKIP_PREREQUISITES=1 mgradm install podman "$FQDN" --image localhost/spike-server --tag test \
+          sudo env UYUNI_SKIP_PREREQUISITES=1 mgradm install podman "$FQDN" --logLevel debug --registry-host localhost:5000 --image spike-server --tag test \
             --ssl-password "$PASS" --admin-password "$PASS" --email admin@example.test --organization "SUSE Test" 2>&1 | tail -15
           rc=${PIPESTATUS[0]}
           marker=$(sudo mgrctl exec 'cat /overlay-marker' 2>&1 | tail -1)
-          echo "| Q3 locally built image | $([ "$marker" = overlay-marker ] && echo YES || echo NO) | install rc=$rc in $(( $(date +%s) - S ))s, marker: $marker |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Q3 locally built image (needs a registry) | $([ "$marker" = overlay-marker ] && echo YES || echo NO) | install rc=$rc in $(( $(date +%s) - S ))s, marker: $marker |" >> "$GITHUB_STEP_SUMMARY"
           [ "$marker" = overlay-marker ]
 
       - name: Collect logs on failure
