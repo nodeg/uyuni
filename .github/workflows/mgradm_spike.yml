@@ -62,6 +62,11 @@ jobs:
       - name: Q2 runner prerequisites (finding from the first run)
         run: echo "| Q2 runner prerequisites | PARTLY | podman 4.9.3 and systemd fine; mgradm refuses with 15 GB RAM (needs 16) and a missing volumes dir, so UYUNI_SKIP_PREREQUISITES=1 is needed |" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Workaround for Q1 - disable IPv6 so mgradm creates an IPv4-only podman network
+        run: |
+          sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1
+          echo "| Q1 workaround | IPv6 disabled | pg_hba matches client by hostname; reverse DNS of the IPv6 client address failed |" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Q1 install unattended from the published development image
         id: q1
         timeout-minutes: 30
