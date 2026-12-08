@@ -59,6 +59,9 @@ jobs:
         run: |
           printf '### Results\n| Question | Result | Detail |\n|---|---|---|\n' >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Q2 runner prerequisites (finding from the first run)
+        run: echo "| Q2 runner prerequisites | PARTLY | podman 4.9.3 and systemd fine; mgradm refuses with 15 GB RAM (needs 16) and a missing volumes dir, so UYUNI_SKIP_PREREQUISITES=1 is needed |" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Q1 install unattended from the published development image
         id: q1
         timeout-minutes: 30
@@ -66,7 +69,7 @@ jobs:
         run: |
           echo "127.0.0.1 $FQDN" | sudo tee -a /etc/hosts
           S=$(date +%s)
-          sudo mgradm install podman "$FQDN" \
+          sudo env UYUNI_SKIP_PREREQUISITES=1 mgradm install podman "$FQDN" \
             --registry-host "$REGISTRY" --image "$IMAGE" --tag latest \
             --ssl-password "$PASS" --admin-password "$PASS" --email admin@example.test \
             --organization "SUSE Test" 2>&1 | tee /tmp/install.log
@@ -126,7 +129,7 @@ jobs:
           S=$(date +%s); sudo mgradm backup create /tmp/backup --skipimages 2>&1 | tail -5; rc1=${PIPESTATUS[0]}; D1=$(( $(date +%s) - S ))
           SIZE=$(sudo du -sh /tmp/backup | cut -f1)
           sudo mgradm uninstall --force --purge-volumes 2>&1 | tail -3
-          S=$(date +%s); sudo mgradm backup restore /tmp/backup --skipimages --restart 2>&1 | tail -5; rc2=${PIPESTATUS[0]}; D2=$(( $(date +%s) - S ))
+          S=$(date +%s); sudo env UYUNI_SKIP_PREREQUISITES=1 mgradm backup restore /tmp/backup --skipimages --restart 2>&1 | tail -5; rc2=${PIPESTATUS[0]}; D2=$(( $(date +%s) - S ))
           S=$(date +%s); until curl -ksf "https://$FQDN/rhn/Login.do" -o /dev/null; do [ $(( $(date +%s) - S )) -gt 600 ] && break; sleep 5; done
           code=$(curl -ks -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d "{\"login\":\"admin\",\"password\":\"$PASS\"}" "https://$FQDN/rhn/manager/api/auth/login")
           echo "| Q7 backup + restore | create rc=$rc1, restore rc=$rc2, API login after restore HTTP $code | backup $SIZE, create ${D1}s, restore ${D2}s (same runner, not a fresh job) |" >> "$GITHUB_STEP_SUMMARY"
@@ -139,7 +142,7 @@ jobs:
           sudo podman pull "$REGISTRY/$IMAGE:latest" >/dev/null 2>&1 || true
           printf 'FROM %s/%s:latest\nRUN echo overlay-marker > /overlay-marker\n' "$REGISTRY" "$IMAGE" | sudo podman build -t localhost/spike-server:test -
           S=$(date +%s)
-          sudo mgradm install podman "$FQDN" --image localhost/spike-server --tag test \
+          sudo env UYUNI_SKIP_PREREQUISITES=1 mgradm install podman "$FQDN" --image localhost/spike-server --tag test \
             --ssl-password "$PASS" --admin-password "$PASS" --email admin@example.test --organization "SUSE Test" 2>&1 | tail -15
           rc=${PIPESTATUS[0]}
           marker=$(sudo mgrctl exec 'cat /overlay-marker' 2>&1 | tail -1)
