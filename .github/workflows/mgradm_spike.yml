@@ -53,7 +53,7 @@ jobs:
           cat > /tmp/install.sh <<'SH'
           # usage: install.sh [extra mgradm install args...]
           nohup bash /tmp/hba_fix.sh > /tmp/hba_fix.log 2>&1 &
-          sudo mgradm install podman "$FQDN" --ssl-password "$PASS" --admin-password "$PASS" \
+          sudo -E mgradm install podman "$FQDN" --ssl-password "$PASS" --admin-password "$PASS" \
             --email admin@example.test --organization "SUSE Test" "$@"
           SH
           cat > /tmp/wait_login.sh <<'SH'
