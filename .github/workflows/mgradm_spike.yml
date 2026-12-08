@@ -74,12 +74,12 @@ jobs:
           disown
 
       - name: Q2 runner prerequisites (finding from the first run)
-        run: echo "| Q2 runner prerequisites | PARTLY | podman 4.9.3 and systemd fine; mgradm refuses with 15 GB RAM (needs 16) and a missing volumes dir, so UYUNI_SKIP_PREREQUISITES=1 is needed |" >> "$GITHUB_STEP_SUMMARY"
+        run: echo "| Q2 runner prerequisites | PARTLY | podman 4.9.3 and systemd fine; mgradm refuses with 15 GB RAM (needs 16) and a missing volumes dir, so UYUNI_SKIP_PREREQUISITES=1 is needed |" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Workaround for Q1 - disable IPv6 so mgradm creates an IPv4-only podman network
         run: |
           sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1
-          echo "| Q1 workaround | IPv6 disabled | pg_hba matches client by hostname; reverse DNS of the IPv6 client address failed |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Q1 workaround | IPv6 disabled | pg_hba matches client by hostname; reverse DNS of the IPv6 client address failed |" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Q1 install unattended from the published development image
         id: q1
@@ -93,7 +93,7 @@ jobs:
             --ssl-password "$PASS" --admin-password "$PASS" --email admin@example.test \
             --organization "SUSE Test" 2>&1 | tee /tmp/install.log
           rc=${PIPESTATUS[0]}
-          echo "| Q1 unattended install | $([ $rc = 0 ] && echo YES || echo NO) | rc=$rc, $(( $(date +%s) - S ))s |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Q1 unattended install | $([ $rc = 0 ] && echo YES || echo NO) | rc=$rc, $(( $(date +%s) - S ))s |" | tee -a "$GITHUB_STEP_SUMMARY"
           exit $rc
 
       - name: Q1 diagnostics (why did the server container exit?)
@@ -125,7 +125,7 @@ jobs:
           S=$(date +%s)
           until curl -ksf "https://$FQDN/rhn/Login.do" -o /dev/null; do [ $(( $(date +%s) - S )) -gt 600 ] && break; sleep 5; done
           code=$(curl -ks -o /tmp/login.out -w '%{http_code}' -H 'Content-Type: application/json' -d "{\"login\":\"admin\",\"password\":\"$PASS\"}" "https://$FQDN/rhn/manager/api/auth/login")
-          echo "| Q5 server usable | $([ "$code" = 200 ] && echo YES || echo NO) | login page after $(( $(date +%s) - S ))s, API login HTTP $code |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Q5 server usable | $([ "$code" = 200 ] && echo YES || echo NO) | login page after $(( $(date +%s) - S ))s, API login HTTP $code |" | tee -a "$GITHUB_STEP_SUMMARY"
           [ "$code" = 200 ]
 
       - name: Q11 mgrctl exec and cp
@@ -135,7 +135,7 @@ jobs:
           out=$(sudo mgrctl exec 'cat /etc/os-release | head -1' 2>&1); rc1=$?
           echo "$out"
           sudo mgrctl cp server:/etc/hostname /tmp/h.out 2>&1; rc2=$?
-          echo "| Q11 mgrctl exec / cp | exec rc=$rc1, cp rc=$rc2 | $(echo "$out" | head -1 | cut -c1-60) |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Q11 mgrctl exec / cp | exec rc=$rc1, cp rc=$rc2 | $(echo "$out" | head -1 | cut -c1-60) |" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Q9 volumes and secrets mgradm creates vs the current scripts
         if: always() && steps.q1.outcome == 'success'
@@ -152,7 +152,7 @@ jobs:
             echo "secrets only mgradm:"; comm -23 /tmp/mgradm_secrets /tmp/script_secrets
             echo "secrets only script:"; comm -13 /tmp/mgradm_secrets /tmp/script_secrets
             echo '```'; echo "</details>"
-          } >> "$GITHUB_STEP_SUMMARY"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
           sudo podman ps -a --format '{{.Names}} {{.Image}}'; sudo systemctl list-units --no-legend 'uyuni*' || true
 
       - name: Q12 hosts contacted during install
@@ -160,7 +160,7 @@ jobs:
         continue-on-error: true
         run: |
           hosts=$(grep -oE 'https?://[A-Za-z0-9.-]+|[a-z0-9.-]+\.(org|com|io|net)(/|:)' /tmp/install.log | sed -E 's#https?://##; s#[/:]$##' | sort | uniq -c | sort -rn | head -8 | awk '{printf "%s(%s) ", $2, $1}')
-          echo "| Q12 hosts in install log | info | $hosts |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Q12 hosts in install log | info | $hosts |" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Q7 backup, destroy, restore
         if: always() && steps.q1.outcome == 'success'
@@ -173,7 +173,29 @@ jobs:
           S=$(date +%s); sudo env UYUNI_SKIP_PREREQUISITES=1 mgradm backup restore /tmp/backup --skipimages --restart 2>&1 | tail -5; rc2=${PIPESTATUS[0]}; D2=$(( $(date +%s) - S ))
           S=$(date +%s); until curl -ksf "https://$FQDN/rhn/Login.do" -o /dev/null; do [ $(( $(date +%s) - S )) -gt 600 ] && break; sleep 5; done
           code=$(curl -ks -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d "{\"login\":\"admin\",\"password\":\"$PASS\"}" "https://$FQDN/rhn/manager/api/auth/login")
-          echo "| Q7 backup + restore | create rc=$rc1, restore rc=$rc2, API login after restore HTTP $code | backup $SIZE, create ${D1}s, restore ${D2}s (same runner, not a fresh job) |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Q7 backup + restore | create rc=$rc1, restore rc=$rc2, API login after restore HTTP $code | backup $SIZE, create ${D1}s, restore ${D2}s (same runner, not a fresh job) |" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Q3a PR code via mgradm --podman-arg bind mount, and via mgrctl cp
+        timeout-minutes: 30
+        continue-on-error: true
+        run: |
+          # mgrctl cp into the running (restored) server
+          echo cp-marker > /tmp/cp-marker
+          sudo mgrctl cp /tmp/cp-marker server:/tmp/cp-marker 2>&1 | tail -2
+          cp_out=$(sudo mgrctl exec 'cat /tmp/cp-marker' 2>&1 | tail -1)
+          echo "| Q3a mgrctl cp into the running server | $([ "$cp_out" = cp-marker ] && echo YES || echo NO) | read back: $cp_out |" | tee -a "$GITHUB_STEP_SUMMARY"
+          # fresh install with a bind mount
+          sudo env UYUNI_SKIP_PREREQUISITES=1 mgradm uninstall --force --purge-volumes 2>&1 | tail -2 || true
+          mkdir -p /tmp/pr-code && echo mounted > /tmp/pr-code/marker
+          nohup bash /tmp/hba_fix.sh > /tmp/hba_fix2.log 2>&1 &
+          S=$(date +%s)
+          sudo env UYUNI_SKIP_PREREQUISITES=1 mgradm install podman "$FQDN" --registry-host "$REGISTRY" --image "$IMAGE" --tag latest \
+            --podman-arg "-v=/tmp/pr-code:/pr-code:ro" \
+            --ssl-password "$PASS" --admin-password "$PASS" --email admin@example.test --organization "SUSE Test" 2>&1 | tail -6
+          rc=${PIPESTATUS[0]}
+          mnt=$(sudo mgrctl exec 'cat /pr-code/marker' 2>&1 | tail -1)
+          dbmnt=$(sudo podman exec uyuni-db ls /pr-code 2>&1 | tail -1)
+          echo "| Q3a --podman-arg bind mount | $([ "$mnt" = mounted ] && echo YES || echo NO) | install rc=$rc in $(( $(date +%s) - S ))s, server sees: $mnt, db container sees: $dbmnt |" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Q3 install from a locally built image (via a local registry)
         timeout-minutes: 30
@@ -192,7 +214,7 @@ jobs:
             --ssl-password "$PASS" --admin-password "$PASS" --email admin@example.test --organization "SUSE Test" 2>&1 | tail -15
           rc=${PIPESTATUS[0]}
           marker=$(sudo mgrctl exec 'cat /overlay-marker' 2>&1 | tail -1)
-          echo "| Q3 locally built image (needs a registry) | $([ "$marker" = overlay-marker ] && echo YES || echo NO) | install rc=$rc in $(( $(date +%s) - S ))s, marker: $marker |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Q3 locally built image (needs a registry) | $([ "$marker" = overlay-marker ] && echo YES || echo NO) | install rc=$rc in $(( $(date +%s) - S ))s, marker: $marker |" | tee -a "$GITHUB_STEP_SUMMARY"
           [ "$marker" = overlay-marker ]
 
       - name: Collect logs on failure
