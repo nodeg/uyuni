@@ -34,7 +34,7 @@ jobs:
           {
             echo "### Runner"
             echo '```'
-            lsb_release -ds; uname -m; podman --version; systemctl is-system-running || true
+            lsb_release -ds; uname -m; podman --version; /usr/lib/podman/netavark --version 2>&1 | head -1; /usr/lib/podman/aardvark-dns --version 2>&1 | head -1; dpkg -l netavark aardvark-dns 2>/dev/null | tail -2 | awk '{print $2, $3}'; systemctl is-system-running || true
             nproc; free -g | sed -n 2p; df -h / | tail -1
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
@@ -58,6 +58,20 @@ jobs:
       - name: Summary header
         run: |
           printf '### Results\n| Question | Result | Detail |\n|---|---|---|\n' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Workaround for Q1 - allow the podman network in pg_hba via pg_hba_custom.conf while the install runs
+        run: |
+          cat > /tmp/hba_fix.sh <<'SH'
+          for i in $(seq 1 180); do
+            if sudo podman exec uyuni-db grep -q 'include_if_exists pg_hba_custom.conf' /var/lib/pgsql/data/pg_hba.conf 2>/dev/null; then
+              sudo podman exec uyuni-db sh -c "echo 'host all all 10.89.0.0/16 scram-sha-256' >> /var/lib/pgsql/data/pg_hba_custom.conf; pg_ctl -D /var/lib/pgsql/data reload" && echo "patched after ${i}s" && exit 0
+            fi
+            sleep 1
+          done
+          echo "gave up"
+          SH
+          nohup bash /tmp/hba_fix.sh > /tmp/hba_fix.log 2>&1 &
+          disown
 
       - name: Q2 runner prerequisites (finding from the first run)
         run: echo "| Q2 runner prerequisites | PARTLY | podman 4.9.3 and systemd fine; mgradm refuses with 15 GB RAM (needs 16) and a missing volumes dir, so UYUNI_SKIP_PREREQUISITES=1 is needed |" >> "$GITHUB_STEP_SUMMARY"
@@ -95,6 +109,12 @@ jobs:
           DBPASS=$(sudo podman secret inspect --showsecret uyuni-db-pass --format '{{.SecretData}}')
           sudo podman run --rm --network uyuni -e PGPASSWORD="$DBPASS" --entrypoint psql "$REGISTRY/$IMAGE:latest" -h db -U spacewalk -d uyuni -c 'select 1' 2>&1 | head -10
           sudo podman run --rm --network uyuni -e PGPASSWORD="$DBPASS" --entrypoint psql "$REGISTRY/$IMAGE:latest" -h db -U spacewalk -l 2>&1 | head -12
+          echo "::endgroup::"
+          echo "::group::reverse DNS inside the uyuni network"
+          DBIP=$(sudo podman inspect uyuni-db --format '{{(index .NetworkSettings.Networks "uyuni").IPAddress}}' 2>/dev/null)
+          echo "db ip: $DBIP"; sudo podman run --rm --network uyuni --entrypoint getent "$REGISTRY/$IMAGE:latest" hosts "$DBIP" 2>&1 | head -3; echo "getent rc=$?"
+          sudo podman run --rm --network uyuni --entrypoint getent "$REGISTRY/$IMAGE:latest" hosts db 2>&1 | head -3
+          cat /tmp/hba_fix.log
           echo "::endgroup::"
           echo "::group::ports and memory"; sudo ss -ltnp | head -20; free -m; echo "::endgroup::"
 
