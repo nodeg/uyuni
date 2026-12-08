@@ -64,7 +64,7 @@ jobs:
           cat > /tmp/hba_fix.sh <<'SH'
           for i in $(seq 1 180); do
             if sudo podman exec uyuni-db grep -q 'include_if_exists pg_hba_custom.conf' /var/lib/pgsql/data/pg_hba.conf 2>/dev/null; then
-              sudo podman exec uyuni-db sh -c "echo 'host all all 10.89.0.0/16 scram-sha-256' >> /var/lib/pgsql/data/pg_hba_custom.conf; pg_ctl -D /var/lib/pgsql/data reload" && echo "patched after ${i}s" && exit 0
+              sudo podman exec -u postgres uyuni-db sh -c "echo 'host all all 10.89.0.0/16 scram-sha-256' >> /var/lib/pgsql/data/pg_hba_custom.conf; pg_ctl -D /var/lib/pgsql/data reload" && echo "patched after ${i}s" && exit 0
             fi
             sleep 1
           done
