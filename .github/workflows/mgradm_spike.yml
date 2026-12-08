@@ -84,6 +84,13 @@ jobs:
           echo "::group::journal uyuni-server"; sudo journalctl -u uyuni-server --no-pager | grep -v 'volume create' | tail -120 | cut -c1-300; echo "::endgroup::"
           echo "::group::podman ps / images / volumes"; sudo podman ps -a; sudo podman images; sudo podman volume ls | wc -l; echo "::endgroup::"
           echo "::group::server unit file"; sudo systemctl cat uyuni-server | cut -c1-300; echo "::endgroup::"
+          echo "::group::DB side"; sudo journalctl -u uyuni-db --no-pager | tail -25 | cut -c1-260; echo "::endgroup::"
+          echo "::group::manual psql from the server image on the uyuni network"
+          sudo podman network ls
+          DBPASS=$(sudo podman secret inspect --showsecret uyuni-db-pass --format '{{.SecretData}}')
+          sudo podman run --rm --network uyuni -e PGPASSWORD="$DBPASS" --entrypoint psql "$REGISTRY/$IMAGE:latest" -h db -U spacewalk -d uyuni -c 'select 1' 2>&1 | head -10
+          sudo podman run --rm --network uyuni -e PGPASSWORD="$DBPASS" --entrypoint psql "$REGISTRY/$IMAGE:latest" -h db -U spacewalk -l 2>&1 | head -12
+          echo "::endgroup::"
           echo "::group::ports and memory"; sudo ss -ltnp | head -20; free -m; echo "::endgroup::"
 
       - name: Q5 server is usable (login page, API login)
