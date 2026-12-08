@@ -21,203 +21,105 @@ env:
   PASS: Spike-pass-123
   IMAGE: systemsmanagement/uyuni/master/containerfile/uyuni/server
   REGISTRY: registry.opensuse.org
+  UYUNI_SKIP_PREREQUISITES: "1"
 
 jobs:
   spike:
+    name: ${{ matrix.case }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [base, backup, bindmount, registry]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Runner facts
-        run: |
-          {
-            echo "### Runner"
-            echo '```'
-            lsb_release -ds; uname -m; podman --version; /usr/lib/podman/netavark --version 2>&1 | head -1; /usr/lib/podman/aardvark-dns --version 2>&1 | head -1; dpkg -l netavark aardvark-dns 2>/dev/null | tail -2 | awk '{print $2, $3}'; systemctl is-system-running || true
-            nproc; free -g | sed -n 2p; df -h / | tail -1
-            echo '```'
-          } | tee -a "$GITHUB_STEP_SUMMARY"
-
-      - name: Install mgradm and mgrctl from the Uyuni apt repository
+      - name: Prepare (tools, IPv6 off, pg_hba helper)
         run: |
           curl -fsSL "$TOOLS_REPO/Release.key" | sudo gpg --dearmor -o /etc/apt/keyrings/uyuni-tools.gpg
           echo "deb [signed-by=/etc/apt/keyrings/uyuni-tools.gpg] $TOOLS_REPO/ /" | sudo tee /etc/apt/sources.list.d/uyuni-tools.list
-          S=$(date +%s)
           sudo apt-get update -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/uyuni-tools.list -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0
           sudo apt-get install -y mgradm mgrctl uyuni-storage-setup-server
-          echo "### Tools: installed in $(( $(date +%s) - S ))s: $(mgradm --version 2>&1 | head -1)" | tee -a "$GITHUB_STEP_SUMMARY"
-
-      - name: Dump the flags of the commands we care about
-        run: |
-          for c in "install podman" "uninstall" "backup create" "backup restore" "backup"; do
-            echo "::group::mgradm $c --help"; mgradm $c --help 2>&1 || true; echo "::endgroup::"
-          done
-          echo "::group::mgrctl exec/cp --help"; mgrctl exec --help 2>&1 || true; mgrctl cp --help 2>&1 || true; echo "::endgroup::"
-
-      - name: Summary header
-        run: |
-          printf '### Results\n| Question | Result | Detail |\n|---|---|---|\n' >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Workaround for Q1 - allow the podman network in pg_hba via pg_hba_custom.conf while the install runs
-        run: |
+          sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1
+          echo "127.0.0.1 $FQDN" | sudo tee -a /etc/hosts
           cat > /tmp/hba_fix.sh <<'SH'
-          for i in $(seq 1 180); do
+          for i in $(seq 1 240); do
             if sudo podman exec uyuni-db grep -q 'include_if_exists pg_hba_custom.conf' /var/lib/pgsql/data/pg_hba.conf 2>/dev/null; then
-              sudo podman exec -u postgres uyuni-db sh -c "echo 'host all all 10.89.0.0/16 scram-sha-256' >> /var/lib/pgsql/data/pg_hba_custom.conf; pg_ctl -D /var/lib/pgsql/data reload" && echo "patched after ${i}s" && exit 0
+              sudo podman exec -u postgres uyuni-db sh -c "echo 'host all all 10.89.0.0/16 scram-sha-256' >> /var/lib/pgsql/data/pg_hba_custom.conf; pg_ctl -D /var/lib/pgsql/data reload" && echo "pg_hba patched after ${i}s" && exit 0
             fi
             sleep 1
           done
-          echo "gave up"
+          echo "pg_hba helper gave up"
           SH
+          cat > /tmp/install.sh <<'SH'
+          # usage: install.sh [extra mgradm install args...]
           nohup bash /tmp/hba_fix.sh > /tmp/hba_fix.log 2>&1 &
-          disown
-
-      - name: Q2 runner prerequisites (finding from the first run)
-        run: echo "| Q2 runner prerequisites | PARTLY | podman 4.9.3 and systemd fine; mgradm refuses with 15 GB RAM (needs 16) and a missing volumes dir, so UYUNI_SKIP_PREREQUISITES=1 is needed |" | tee -a "$GITHUB_STEP_SUMMARY"
-
-      - name: Workaround for Q1 - disable IPv6 so mgradm creates an IPv4-only podman network
-        run: |
-          sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1
-          echo "| Q1 workaround | IPv6 disabled | pg_hba matches client by hostname; reverse DNS of the IPv6 client address failed |" | tee -a "$GITHUB_STEP_SUMMARY"
-
-      - name: Q1 install unattended from the published development image
-        id: q1
-        timeout-minutes: 30
-        continue-on-error: true
-        run: |
-          echo "127.0.0.1 $FQDN" | sudo tee -a /etc/hosts
+          sudo mgradm install podman "$FQDN" --ssl-password "$PASS" --admin-password "$PASS" \
+            --email admin@example.test --organization "SUSE Test" "$@"
+          SH
+          cat > /tmp/wait_login.sh <<'SH'
           S=$(date +%s)
-          sudo env UYUNI_SKIP_PREREQUISITES=1 mgradm install podman "$FQDN" --logLevel debug \
-            --registry-host "$REGISTRY" --image "$IMAGE" --tag latest \
-            --ssl-password "$PASS" --admin-password "$PASS" --email admin@example.test \
-            --organization "SUSE Test" 2>&1 | tee /tmp/install.log
-          rc=${PIPESTATUS[0]}
-          echo "| Q1 unattended install | $([ $rc = 0 ] && echo YES || echo NO) | rc=$rc, $(( $(date +%s) - S ))s |" | tee -a "$GITHUB_STEP_SUMMARY"
-          exit $rc
-
-      - name: Q1 diagnostics (why did the server container exit?)
-        if: always() && steps.q1.outcome == 'failure'
-        continue-on-error: true
-        run: |
-          echo "::group::journal uyuni-server"; sudo journalctl -u uyuni-server --no-pager | grep -v 'volume create' | tail -120 | cut -c1-300; echo "::endgroup::"
-          echo "::group::podman ps / images / volumes"; sudo podman ps -a; sudo podman images; sudo podman volume ls | wc -l; echo "::endgroup::"
-          echo "::group::server unit file"; sudo systemctl cat uyuni-server | cut -c1-300; echo "::endgroup::"
-          echo "::group::DB side"; sudo journalctl -u uyuni-db --no-pager | tail -25 | cut -c1-260; echo "::endgroup::"
-          echo "::group::manual psql from the server image on the uyuni network"
-          sudo podman network ls
-          DBPASS=$(sudo podman secret inspect --showsecret uyuni-db-pass --format '{{.SecretData}}')
-          sudo podman run --rm --network uyuni -e PGPASSWORD="$DBPASS" --entrypoint psql "$REGISTRY/$IMAGE:latest" -h db -U spacewalk -d uyuni -c 'select 1' 2>&1 | head -10
-          sudo podman run --rm --network uyuni -e PGPASSWORD="$DBPASS" --entrypoint psql "$REGISTRY/$IMAGE:latest" -h db -U spacewalk -l 2>&1 | head -12
-          echo "::endgroup::"
-          echo "::group::reverse DNS inside the uyuni network"
-          DBIP=$(sudo podman inspect uyuni-db --format '{{(index .NetworkSettings.Networks "uyuni").IPAddress}}' 2>/dev/null)
-          echo "db ip: $DBIP"; sudo podman run --rm --network uyuni --entrypoint getent "$REGISTRY/$IMAGE:latest" hosts "$DBIP" 2>&1 | head -3; echo "getent rc=$?"
-          sudo podman run --rm --network uyuni --entrypoint getent "$REGISTRY/$IMAGE:latest" hosts db 2>&1 | head -3
-          cat /tmp/hba_fix.log
-          echo "::endgroup::"
-          echo "::group::ports and memory"; sudo ss -ltnp | head -20; free -m; echo "::endgroup::"
-
-      - name: Q5 server is usable (login page, API login)
-        if: always() && steps.q1.outcome == 'success'
-        continue-on-error: true
-        run: |
-          S=$(date +%s)
-          until curl -ksf "https://$FQDN/rhn/Login.do" -o /dev/null; do [ $(( $(date +%s) - S )) -gt 600 ] && break; sleep 5; done
-          code=$(curl -ks -o /tmp/login.out -w '%{http_code}' -H 'Content-Type: application/json' -d "{\"login\":\"admin\",\"password\":\"$PASS\"}" "https://$FQDN/rhn/manager/api/auth/login")
-          echo "| Q5 server usable | $([ "$code" = 200 ] && echo YES || echo NO) | login page after $(( $(date +%s) - S ))s, API login HTTP $code |" | tee -a "$GITHUB_STEP_SUMMARY"
-          [ "$code" = 200 ]
-
-      - name: Q11 mgrctl exec and cp
-        if: always() && steps.q1.outcome == 'success'
-        continue-on-error: true
-        run: |
-          out=$(sudo mgrctl exec 'cat /etc/os-release | head -1' 2>&1); rc1=$?
-          echo "$out"
-          sudo mgrctl cp server:/etc/hostname /tmp/h.out 2>&1; rc2=$?
-          echo "| Q11 mgrctl exec / cp | exec rc=$rc1, cp rc=$rc2 | $(echo "$out" | head -1 | cut -c1-60) |" | tee -a "$GITHUB_STEP_SUMMARY"
-
-      - name: Q9 volumes and secrets mgradm creates vs the current scripts
-        if: always() && steps.q1.outcome == 'success'
-        continue-on-error: true
-        run: |
-          sudo podman volume ls --format '{{.Name}}' | sort > /tmp/mgradm_volumes
-          sudo podman secret ls --format '{{.Name}}' | sort > /tmp/mgradm_secrets
-          grep -oE '\-v [a-z0-9-]+:' testsuite/podman_runner/08_start_server.sh | sed 's/-v //; s/://' | sort -u > /tmp/script_volumes
-          grep -oE 'secret create [a-z0-9-]+' testsuite/podman_runner/07_server_setup.sh | awk '{print $3}' | sort -u > /tmp/script_secrets
-          {
-            echo "<details><summary>Q9 volumes: mgradm ($(wc -l </tmp/mgradm_volumes)) vs 08_start_server.sh ($(wc -l </tmp/script_volumes))</summary>"; echo '```'
-            echo "only mgradm:"; comm -23 /tmp/mgradm_volumes /tmp/script_volumes
-            echo "only script:"; comm -13 /tmp/mgradm_volumes /tmp/script_volumes
-            echo "secrets only mgradm:"; comm -23 /tmp/mgradm_secrets /tmp/script_secrets
-            echo "secrets only script:"; comm -13 /tmp/mgradm_secrets /tmp/script_secrets
-            echo '```'; echo "</details>"
-          } | tee -a "$GITHUB_STEP_SUMMARY"
-          sudo podman ps -a --format '{{.Names}} {{.Image}}'; sudo systemctl list-units --no-legend 'uyuni*' || true
-
-      - name: Q12 hosts contacted during install
-        if: always() && steps.q1.outcome != 'skipped'
-        continue-on-error: true
-        run: |
-          hosts=$(grep -oE 'https?://[A-Za-z0-9.-]+|[a-z0-9.-]+\.(org|com|io|net)(/|:)' /tmp/install.log | sed -E 's#https?://##; s#[/:]$##' | sort | uniq -c | sort -rn | head -8 | awk '{printf "%s(%s) ", $2, $1}')
-          echo "| Q12 hosts in install log | info | $hosts |" | tee -a "$GITHUB_STEP_SUMMARY"
-
-      - name: Q7 backup, destroy, restore
-        if: always() && steps.q1.outcome == 'success'
-        timeout-minutes: 30
-        continue-on-error: true
-        run: |
-          S=$(date +%s); sudo mgradm backup create /tmp/backup --skipimages 2>&1 | tail -5; rc1=${PIPESTATUS[0]}; D1=$(( $(date +%s) - S ))
-          SIZE=$(sudo du -sh /tmp/backup | cut -f1)
-          sudo mgradm uninstall --force --purge-volumes 2>&1 | tail -3
-          S=$(date +%s); sudo env UYUNI_SKIP_PREREQUISITES=1 mgradm backup restore /tmp/backup --skipimages --restart 2>&1 | tail -5; rc2=${PIPESTATUS[0]}; D2=$(( $(date +%s) - S ))
-          S=$(date +%s); until curl -ksf "https://$FQDN/rhn/Login.do" -o /dev/null; do [ $(( $(date +%s) - S )) -gt 600 ] && break; sleep 5; done
+          until curl -ksf "https://$FQDN/rhn/Login.do" -o /dev/null; do [ $(( $(date +%s) - S )) -gt ${1:-300} ] && echo "login page never came up" && exit 1; sleep 5; done
           code=$(curl -ks -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d "{\"login\":\"admin\",\"password\":\"$PASS\"}" "https://$FQDN/rhn/manager/api/auth/login")
-          echo "| Q7 backup + restore | create rc=$rc1, restore rc=$rc2, API login after restore HTTP $code | backup $SIZE, create ${D1}s, restore ${D2}s (same runner, not a fresh job) |" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "login page after $(( $(date +%s) - S ))s, API login HTTP $code"; [ "$code" = 200 ]
+          SH
 
-      - name: Q3a PR code via mgradm --podman-arg bind mount, and via mgrctl cp
-        timeout-minutes: 30
-        continue-on-error: true
+      - name: base - install, usable, mgrctl, volumes, hosts
+        if: matrix.case == 'base'
         run: |
-          # mgrctl cp into the running (restored) server
-          echo cp-marker > /tmp/cp-marker
-          sudo mgrctl cp /tmp/cp-marker server:/tmp/cp-marker 2>&1 | tail -2
-          cp_out=$(sudo mgrctl exec 'cat /tmp/cp-marker' 2>&1 | tail -1)
-          echo "| Q3a mgrctl cp into the running server | $([ "$cp_out" = cp-marker ] && echo YES || echo NO) | read back: $cp_out |" | tee -a "$GITHUB_STEP_SUMMARY"
-          # fresh install with a bind mount
-          sudo env UYUNI_SKIP_PREREQUISITES=1 mgradm uninstall --force --purge-volumes 2>&1 | tail -2 || true
-          mkdir -p /tmp/pr-code && echo mounted > /tmp/pr-code/marker
-          nohup bash /tmp/hba_fix.sh > /tmp/hba_fix2.log 2>&1 &
           S=$(date +%s)
-          sudo env UYUNI_SKIP_PREREQUISITES=1 mgradm install podman "$FQDN" --registry-host "$REGISTRY" --image "$IMAGE" --tag latest \
-            --podman-arg "-v=/tmp/pr-code:/pr-code:ro" \
-            --ssl-password "$PASS" --admin-password "$PASS" --email admin@example.test --organization "SUSE Test" 2>&1 | tail -6
-          rc=${PIPESTATUS[0]}
-          mnt=$(sudo mgrctl exec 'cat /pr-code/marker' 2>&1 | tail -1)
-          dbmnt=$(sudo podman exec uyuni-db ls /pr-code 2>&1 | tail -1)
-          echo "| Q3a --podman-arg bind mount | $([ "$mnt" = mounted ] && echo YES || echo NO) | install rc=$rc in $(( $(date +%s) - S ))s, server sees: $mnt, db container sees: $dbmnt |" | tee -a "$GITHUB_STEP_SUMMARY"
+          sudo -E bash /tmp/install.sh --registry-host "$REGISTRY" --image "$IMAGE" --tag latest 2>&1 | tee /tmp/install.log; rc=${PIPESTATUS[0]}
+          echo "RESULT base-install: rc=$rc in $(( $(date +%s) - S ))s"
+          bash /tmp/wait_login.sh 120 | sed 's/^/RESULT base-usable: /'
+          echo cp-marker > /tmp/cp-marker
+          sudo mgrctl cp /tmp/cp-marker server:/tmp/cp-marker 2>&1 | tail -1
+          echo "RESULT mgrctl-cp: read back '$(sudo mgrctl exec 'cat /tmp/cp-marker' 2>&1 | tail -1)'"
+          echo "RESULT mgrctl-exec: '$(sudo mgrctl exec 'echo hello-from-server' 2>&1 | tail -1)'"
+          sudo podman volume ls --format '{{.Name}}' | sort > /tmp/mv; sudo podman secret ls --format '{{.Name}}' | sort > /tmp/ms
+          grep -oE '\-v [a-z0-9-]+:' testsuite/podman_runner/08_start_server.sh 2>/dev/null | sed 's/-v //; s/://' | sort -u > /tmp/sv || true
+          echo "RESULT volumes: mgradm=$(wc -l </tmp/mv) volumes: $(tr '\n' ' ' </tmp/mv)"
+          echo "RESULT secrets: $(tr '\n' ' ' </tmp/ms)"
+          echo "RESULT hosts: $(grep -oE '[a-z0-9.-]+\.(org|com|io|net)' /tmp/install.log | sort | uniq -c | sort -rn | head -5 | awk '{printf "%s(%s) ", $2, $1}')"
 
-      - name: Q3 install from a locally built image (via a local registry)
-        timeout-minutes: 30
-        continue-on-error: true
+      - name: backup - install, backup, uninstall, restore, start
+        if: matrix.case == 'backup'
+        timeout-minutes: 40
         run: |
-          sudo env UYUNI_SKIP_PREREQUISITES=1 mgradm uninstall --force --purge-volumes 2>&1 | tail -2 || true
+          sudo -E bash /tmp/install.sh --registry-host "$REGISTRY" --image "$IMAGE" --tag latest 2>&1 | tail -3
+          bash /tmp/wait_login.sh 120 | sed 's/^/RESULT backup-before: /'
+          S=$(date +%s); sudo mgradm backup create /tmp/backup --skipimages 2>&1 | tail -2; echo "RESULT backup-create: rc=${PIPESTATUS[0]} $(( $(date +%s) - S ))s size $(sudo du -sh /tmp/backup | cut -f1)"
+          sudo mgradm uninstall --force --purge-volumes 2>&1 | tail -2
+          S=$(date +%s); sudo -E mgradm backup restore /tmp/backup --skipimages 2>&1 | tail -4; echo "RESULT backup-restore: rc=${PIPESTATUS[0]} $(( $(date +%s) - S ))s"
+          echo "units after restore: $(sudo systemctl list-unit-files 'uyuni*' --no-legend | tr '\n' ' ')"
+          S=$(date +%s); sudo -E mgradm start 2>&1 | tail -4; echo "RESULT mgradm-start: rc=${PIPESTATUS[0]} $(( $(date +%s) - S ))s"
+          bash /tmp/wait_login.sh 400 | sed 's/^/RESULT backup-after: /'
+
+      - name: bindmount - PR code via --podman-arg
+        if: matrix.case == 'bindmount'
+        run: |
+          mkdir -p /tmp/pr-code && echo mounted > /tmp/pr-code/marker
+          sudo -E bash /tmp/install.sh --registry-host "$REGISTRY" --image "$IMAGE" --tag latest --podman-arg "-v=/tmp/pr-code:/pr-code:ro" 2>&1 | tail -4
+          bash /tmp/wait_login.sh 120 | sed 's/^/RESULT bindmount-usable: /'
+          echo "RESULT bindmount: server sees '$(sudo mgrctl exec 'cat /pr-code/marker' 2>&1 | tail -1)'; db sees '$(sudo podman exec uyuni-db ls /pr-code 2>&1 | tail -1)'"
+          echo "RESULT bindmount-unit: $(sudo systemctl cat uyuni-server | grep -c 'pr-code') lines mention pr-code in the server unit"
+
+      - name: registry - overlay image through a local registry (server and db image)
+        if: matrix.case == 'registry'
+        run: |
           sudo mkdir -p /etc/containers/registries.conf.d
           printf '[[registry]]\nlocation = "localhost:5000"\ninsecure = true\n' | sudo tee /etc/containers/registries.conf.d/999-spike.conf
-          sudo podman run -d --name spike-registry -p 5000:5000 ghcr.io/uyuni-project/uyuni/ci-container-registry:master
-          sleep 5
-          sudo podman pull "$REGISTRY/$IMAGE:latest" >/dev/null 2>&1 || true
-          printf 'FROM %s/%s:latest\nRUN echo overlay-marker > /overlay-marker\n' "$REGISTRY" "$IMAGE" | sudo podman build -t localhost:5000/spike-server:test -
-          sudo podman push --tls-verify=false localhost:5000/spike-server:test
+          sudo podman run -d --name spike-registry -p 5000:5000 ghcr.io/uyuni-project/uyuni/ci-container-registry:master; sleep 5
+          sudo podman pull "$REGISTRY/$IMAGE:latest" >/dev/null; sudo podman pull "$REGISTRY/uyuni/server-postgresql:latest" >/dev/null
+          printf 'FROM %s/%s:latest\nRUN echo overlay-marker > /overlay-marker\n' "$REGISTRY" "$IMAGE" | sudo podman build -t localhost:5000/uyuni/server:test -
+          sudo podman tag "$REGISTRY/uyuni/server-postgresql:latest" localhost:5000/uyuni/server-postgresql:test
+          sudo podman push --tls-verify=false localhost:5000/uyuni/server:test; sudo podman push --tls-verify=false localhost:5000/uyuni/server-postgresql:test
           S=$(date +%s)
-          sudo env UYUNI_SKIP_PREREQUISITES=1 mgradm install podman "$FQDN" --logLevel debug --registry-host localhost:5000 --image spike-server --tag test \
-            --ssl-password "$PASS" --admin-password "$PASS" --email admin@example.test --organization "SUSE Test" 2>&1 | tail -15
-          rc=${PIPESTATUS[0]}
-          marker=$(sudo mgrctl exec 'cat /overlay-marker' 2>&1 | tail -1)
-          echo "| Q3 locally built image (needs a registry) | $([ "$marker" = overlay-marker ] && echo YES || echo NO) | install rc=$rc in $(( $(date +%s) - S ))s, marker: $marker |" | tee -a "$GITHUB_STEP_SUMMARY"
-          [ "$marker" = overlay-marker ]
+          sudo -E bash /tmp/install.sh --registry-host localhost:5000 --tag test 2>&1 | tail -6; rc=${PIPESTATUS[0]}
+          echo "RESULT registry-install: rc=$rc in $(( $(date +%s) - S ))s"
+          bash /tmp/wait_login.sh 120 | sed 's/^/RESULT registry-usable: /'
+          echo "RESULT registry-overlay: server has marker '$(sudo mgrctl exec 'cat /overlay-marker' 2>&1 | tail -1)'"
 
-      - name: Collect logs on failure
+      - name: Logs
         if: always()
         run: |
-          sudo podman ps -a || true; sudo journalctl -u 'uyuni*' --no-pager -n 80 2>/dev/null | tail -80 || true; df -h / | tail -1
+          cat /tmp/hba_fix.log 2>/dev/null; sudo podman ps -a --format '{{.Names}} {{.Status}}'
+          sudo journalctl -u uyuni-server --no-pager 2>/dev/null | grep -v 'volume create' | tail -25 | cut -c1-240
