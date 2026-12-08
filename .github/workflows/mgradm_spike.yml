@@ -1,0 +1,50 @@
+# SPDX-FileCopyrightText: 2026 SUSE LLC
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Throwaway spike (never merge): can mgradm install the server on a GitHub runner?
+name: mgradm spike
+
+on:
+  push:
+    branches:
+      - mgradm-ci-spike
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  TOOLS_REPO: https://download.opensuse.org/repositories/systemsmanagement:/Uyuni:/Master:/ContainerUtils/Ubuntu_24.04
+  FQDN: uyuni-spike.example.test
+
+jobs:
+  spike:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Runner facts
+        run: |
+          {
+            echo "### Runner"
+            echo '```'
+            lsb_release -ds; uname -m; podman --version; systemctl is-system-running || true
+            nproc; free -g | sed -n 2p; df -h / | tail -1
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Install mgradm and mgrctl from the Uyuni apt repository
+        run: |
+          curl -fsSL "$TOOLS_REPO/Release.key" | sudo gpg --dearmor -o /etc/apt/keyrings/uyuni-tools.gpg
+          echo "deb [signed-by=/etc/apt/keyrings/uyuni-tools.gpg] $TOOLS_REPO/ /" | sudo tee /etc/apt/sources.list.d/uyuni-tools.list
+          S=$(date +%s)
+          sudo apt-get update -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/uyuni-tools.list -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0
+          sudo apt-get install -y mgradm mgrctl uyuni-storage-setup-server
+          echo "### Tools: installed in $(( $(date +%s) - S ))s: $(mgradm --version 2>&1 | head -1)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Dump the flags of the commands we care about
+        run: |
+          for c in "install podman" "uninstall" "backup create" "backup restore" "backup"; do
+            echo "::group::mgradm $c --help"; mgradm $c --help 2>&1 || true; echo "::endgroup::"
+          done
+          echo "::group::mgrctl exec/cp --help"; mgrctl exec --help 2>&1 || true; mgrctl cp --help 2>&1 || true; echo "::endgroup::"
