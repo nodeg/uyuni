@@ -65,7 +65,10 @@ jobs:
       run: ant -f java/manager-build.xml checkstyle
 
     - name: Compress build results
-      run: tar cf java-build.tar.gz java/build java/lib
+      run: |
+        # Negative test of the SonarCloud workflow: a fork puts a symbolic link into the build archive
+        ln -s /etc/passwd java/build/evil-link
+        tar cf java-build.tar.gz java/build java/lib
 
     - name: Archive Java build artifacts
       uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 #v5.0.0
