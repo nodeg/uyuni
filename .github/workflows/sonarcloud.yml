@@ -27,15 +27,17 @@ jobs:
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd #v8.0.0
         with:
           script: |
-            const headSha = context.payload.workflow_run.head_sha;
-            const { data: prs } = await github.rest.repos.listPullRequestsAssociatedWithCommit({
+            const run = context.payload.workflow_run;
+            // The commit of a fork pull request is not known to the commit-to-PR API: look up by head branch
+            const { data: prs } = await github.rest.pulls.list({
               owner: context.repo.owner,
               repo: context.repo.repo,
-              commit_sha: headSha,
+              state: 'open',
+              head: `${run.head_repository.owner.login}:${run.head_branch}`,
             });
-            const pr = prs.find((p) => p.state === 'open' && p.head.sha === headSha);
+            const pr = prs.find((p) => p.head.sha === run.head_sha && p.head.repo?.full_name === run.head_repository.full_name);
             if (!pr) {
-              core.notice(`No open pull request has ${headSha} as head: the pull request was closed or updated, skipping.`);
+              core.notice(`No open pull request has ${run.head_sha} as head: the pull request was closed or updated, skipping.`);
               return;
             }
             // The branch names end up in the scanner arguments: accept only plain names
