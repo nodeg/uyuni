@@ -10,3 +10,5 @@
 #
 # SPDX-License-Identifier: GPL-2.0-only
 #
+
+# Test of the SonarCloud workflow with a fork pull request, do not merge
