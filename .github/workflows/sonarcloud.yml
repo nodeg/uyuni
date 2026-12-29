@@ -129,8 +129,8 @@ jobs:
           SONAR_TOKEN: ${{ secrets.SONARQUBE_AUTH_UYUNI }}
         with:
           args: >
-            -Dsonar.junit.reportPaths=""
-            -Dsonar.coverage.jacoco.xmlReportPaths=""
+            -Dsonar.junit.reportPaths=
+            -Dsonar.coverage.jacoco.xmlReportPaths=
             -Dsonar.scm.revision=${{ github.event.workflow_run.head_sha }}
             -Dsonar.host.url=https://sonarcloud.io
             -Dsonar.pullrequest.key=${{ steps.pr.outputs.number }}
