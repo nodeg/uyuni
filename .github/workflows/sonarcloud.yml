@@ -35,7 +35,13 @@ jobs:
               state: 'open',
               head: `${run.head_repository.owner.login}:${run.head_branch}`,
             });
-            const pr = prs.find((p) => p.head.sha === run.head_sha && p.head.repo?.full_name === run.head_repository.full_name);
+            const matches = prs.filter((p) => p.head.sha === run.head_sha && p.head.repo?.full_name === run.head_repository.full_name);
+            if (matches.length > 1) {
+              // The same branch can be open against several base branches: do not guess
+              core.setFailed(`More than one open pull request has ${run.head_sha} as head: ${matches.map((p) => '#' + p.number).join(', ')}`);
+              return;
+            }
+            const pr = matches[0];
             if (!pr) {
               core.notice(`No open pull request has ${run.head_sha} as head: the pull request was closed or updated, skipping.`);
               return;
